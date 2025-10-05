@@ -1,0 +1,42 @@
+{
+  "realm": "kafka",
+  "enabled": true,
+  "clients": [
+    {
+      "clientId": "kafka-broker",
+      "secret": "kafka-broker-secret",
+      "serviceAccountsEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "attributes": {
+        "access.token.lifespan": "3600"
+      }
+    },
+    {
+      "clientId": "kconnect-client",
+      "secret": "kconnect-secret",
+      "serviceAccountsEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false
+    },
+    {
+      "clientId": "kafka-ui-client",
+      "secret": "kui-secret",
+      "serviceAccountsEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false
+    },
+    {
+      "clientId": "kafka-client",
+      "secret": "kclient-secret",
+      "serviceAccountsEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false
+    }
+  ]
+}

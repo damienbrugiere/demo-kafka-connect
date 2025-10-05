@@ -1,0 +1,253 @@
+version: '3.8'
+
+services:
+  # ---------- Keycloak ----------
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    container_name: keycloak
+    command:
+      - start-dev
+      - --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_DB: dev-mem
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import
+    ports:
+      - "8080:8080"
+    networks:
+      - kafka-net
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080 && echo -e 'GET /realms/kafka HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && timeout 1 cat <&3 | grep -q '200\\|301\\|302' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+  # ---------- Kafka avec OAuth2 (Strimzi) ----------
+  kafka:
+    image: quay.io/strimzi/kafka:latest-kafka-3.7.0
+    container_name: kafka
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    environment:
+      # --- KRaft mode ---
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_NODE_ID: 1
+      KAFKA_CLUSTER_ID: kKHB4DmTSS6gsJI3oQg3Sg
+      
+      # --- Listeners : OAuth2 (9092) + PLAINTEXT pour UI (9094) ---
+      KAFKA_LISTENERS: SASL_PLAINTEXT://:9092,PLAINTEXT://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: SASL_PLAINTEXT://kafka:9092,PLAINTEXT://kafka:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: SASL_PLAINTEXT
+      
+      # --- SASL OAuth2 Configuration ---
+      KAFKA_SASL_ENABLED_MECHANISMS: OAUTHBEARER
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: OAUTHBEARER
+      
+      # OAuth2 pour le listener SASL_PLAINTEXT
+      KAFKA_LISTENER_NAME_SASL_PLAINTEXT_OAUTHBEARER_SASL_JAAS_CONFIG: |
+        org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required
+        oauth.client.id="kafka-broker"
+        oauth.client.secret="kafka-broker-secret"
+        oauth.token.endpoint.uri="http://keycloak:8080/realms/kafka/protocol/openid-connect/token"
+        oauth.jwks.endpoint.uri="http://keycloak:8080/realms/kafka/protocol/openid-connect/certs"
+        oauth.valid.issuer.uri="http://keycloak:8080/realms/kafka";
+      KAFKA_LISTENER_NAME_SASL_PLAINTEXT_OAUTHBEARER_SASL_LOGIN_CALLBACK_HANDLER_CLASS: io.strimzi.kafka.oauth.client.JaasClientOauthLoginCallbackHandler
+      KAFKA_LISTENER_NAME_SASL_PLAINTEXT_OAUTHBEARER_SASL_SERVER_CALLBACK_HANDLER_CLASS: io.strimzi.kafka.oauth.server.JaasServerOauthValidatorCallbackHandler
+      
+      # --- Storage ---
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      
+      # --- Topics / replication ---
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      
+      # --- ACL ---
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "true"
+    user: root
+    command:
+      - /bin/bash
+      - -c
+      - |
+        # Créer et configurer les permissions des répertoires nécessaires
+        mkdir -p /var/lib/kafka/data
+        mkdir -p /opt/kafka/logs
+        mkdir -p /tmp/kafka-logs
+        chown -R 1001:1001 /var/lib/kafka/data
+        chown -R 1001:1001 /opt/kafka/logs
+        chown -R 1001:1001 /tmp/kafka-logs
+        chmod -R 755 /var/lib/kafka/data
+        chmod -R 755 /opt/kafka/logs
+        
+        export LOG_DIR=/opt/kafka/logs
+        
+        # Attendre que Keycloak soit prêt
+        echo "Waiting for Keycloak to be ready..."
+        until curl -sf http://keycloak:8080/realms/kafka/protocol/openid-connect/certs > /dev/null 2>&1; do
+          echo "Keycloak is not ready yet, waiting..."
+          sleep 5
+        done
+        echo "Keycloak is ready!"
+        
+        # Créer un fichier de configuration minimal
+        cat > /tmp/server.properties << EOF
+        process.roles=broker,controller
+        node.id=1
+        controller.quorum.voters=1@kafka:9093
+        listeners=SASL_PLAINTEXT://:9092,PLAINTEXT://:9094,CONTROLLER://:9093
+        advertised.listeners=SASL_PLAINTEXT://kafka:9092,PLAINTEXT://kafka:9094
+        listener.security.protocol.map=CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,PLAINTEXT:PLAINTEXT
+        controller.listener.names=CONTROLLER
+        inter.broker.listener.name=SASL_PLAINTEXT
+        log.dirs=/var/lib/kafka/data
+        
+        # SASL/OAuth2
+        sasl.enabled.mechanisms=OAUTHBEARER
+        sasl.mechanism.inter.broker.protocol=OAUTHBEARER
+        
+        listener.name.sasl_plaintext.oauthbearer.sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required oauth.client.id="kafka-broker" oauth.client.secret="kafka-broker-secret" oauth.token.endpoint.uri="http://keycloak:8080/realms/kafka/protocol/openid-connect/token" oauth.jwks.endpoint.uri="http://keycloak:8080/realms/kafka/protocol/openid-connect/certs" oauth.valid.issuer.uri="http://keycloak:8080/realms/kafka";
+        listener.name.sasl_plaintext.oauthbearer.sasl.login.callback.handler.class=io.strimzi.kafka.oauth.client.JaasClientOauthLoginCallbackHandler
+        listener.name.sasl_plaintext.oauthbearer.sasl.server.callback.handler.class=io.strimzi.kafka.oauth.server.JaasServerOauthValidatorCallbackHandler
+        
+        # Replication
+        offsets.topic.replication.factor=1
+        transaction.state.log.replication.factor=1
+        transaction.state.log.min.isr=1
+        
+        # ACL
+        authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer
+        allow.everyone.if.no.acl.found=true
+        EOF
+        
+        # Formatter et démarrer en tant qu'utilisateur kafka
+        su - kafka -s /bin/bash -c "/opt/kafka/bin/kafka-storage.sh format -t $${KAFKA_CLUSTER_ID} -c /tmp/server.properties || true"
+        exec su - kafka -s /bin/bash -c "/opt/kafka/bin/kafka-server-start.sh /tmp/server.properties"
+    ports:
+      - "9092:9092"
+      - "9094:9094"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - kafka-net
+
+
+  # ---------- Kafka Connect (Strimzi avec OAuth2) ----------
+  kafka-connect:
+    image: quay.io/strimzi/kafka:latest-kafka-3.7.0
+    container_name: kafka-connect
+    depends_on:
+      - kafka
+      - keycloak
+    command:
+      - /bin/bash
+      - -c
+      - |
+        # Créer le fichier de configuration Connect
+        cat > /tmp/connect-distributed.properties << EOF
+        bootstrap.servers=kafka:9092
+        group.id=connect-cluster
+        key.converter=org.apache.kafka.connect.json.JsonConverter
+        value.converter=org.apache.kafka.connect.json.JsonConverter
+        key.converter.schemas.enable=false
+        value.converter.schemas.enable=false
+        offset.storage.topic=connect-offsets
+        offset.storage.replication.factor=1
+        config.storage.topic=connect-configs
+        config.storage.replication.factor=1
+        status.storage.topic=connect-status
+        status.storage.replication.factor=1
+        
+        # OAuth2 Configuration
+        security.protocol=SASL_PLAINTEXT
+        sasl.mechanism=OAUTHBEARER
+        sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required oauth.client.id="kconnect-client" oauth.client.secret="kconnect-secret" oauth.token.endpoint.uri="http://keycloak:8080/realms/kafka/protocol/openid-connect/token";
+        sasl.login.callback.handler.class=io.strimzi.kafka.oauth.client.JaasClientOauthLoginCallbackHandler
+        
+        # Consumer OAuth2
+        consumer.security.protocol=SASL_PLAINTEXT
+        consumer.sasl.mechanism=OAUTHBEARER
+        consumer.sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required oauth.client.id="kconnect-client" oauth.client.secret="kconnect-secret" oauth.token.endpoint.uri="http://keycloak:8080/realms/kafka/protocol/openid-connect/token";
+        consumer.sasl.login.callback.handler.class=io.strimzi.kafka.oauth.client.JaasClientOauthLoginCallbackHandler
+        
+        # Producer OAuth2
+        producer.security.protocol=SASL_PLAINTEXT
+        producer.sasl.mechanism=OAUTHBEARER
+        producer.sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required oauth.client.id="kconnect-client" oauth.client.secret="kconnect-secret" oauth.token.endpoint.uri="http://keycloak:8080/realms/kafka/protocol/openid-connect/token";
+        producer.sasl.login.callback.handler.class=io.strimzi.kafka.oauth.client.JaasClientOauthLoginCallbackHandler
+        
+        plugin.path=/opt/kafka/plugins
+        rest.port=8083
+        rest.advertised.host.name=kafka-connect
+        EOF
+        
+        # Créer le répertoire des plugins
+        mkdir -p /opt/kafka/plugins
+        
+        # Démarrer Kafka Connect
+        /opt/kafka/bin/connect-distributed.sh /tmp/connect-distributed.properties
+    ports:
+      - "8083:8083"
+    volumes:
+      - connect_data:/opt/kafka/plugins
+    networks:
+      - kafka-net
+
+  # ---------- PostgreSQL ----------
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: pass
+      POSTGRES_DB: testdb
+    ports:
+      - "5432:5432"
+    networks:
+      - kafka-net
+
+  # ---------- MySQL ----------
+  mysql:
+    image: mysql:8.0
+    container_name: mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: testdb
+      MYSQL_USER: user
+      MYSQL_PASSWORD: pass
+    ports:
+      - "3306:3306"
+    networks:
+      - kafka-net
+
+  # ---------- Kafka UI (Client Web) ----------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      - kafka
+      - keycloak
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9094
+      KAFKA_CLUSTERS_0_PROPERTIES_SECURITY_PROTOCOL: PLAINTEXT
+      AUTH_TYPE: DISABLED
+    ports:
+      - "8081:8080"
+    networks:
+      - kafka-net
+
+volumes:
+  kafka_data:
+  connect_data:
+
+networks:
+  kafka-net:
+    driver: bridge
